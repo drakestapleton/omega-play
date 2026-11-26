@@ -1,0 +1,331 @@
+note SPDX-License-Identifier: Apache-2.0
+note om/frame_pace.om
+note Pure seeded OM-2 just-in-time frame pacer (40/45/60/90 Hz targets) and paired A/B
+note frametime comparator (p50, p95, p99, 1% low, 0.1% low, stutter >25ms, FPS/Watt)
+note to prove zero snake oil.
+
+const FP_MAX_FRAMES ulong 256
+const FP_STUTTER_US ulong 25000
+const FP_JIT_MARGIN_US ulong 800
+
+const FP_VERDICT_INVALID long 0
+const FP_VERDICT_IMPROVED long 1
+const FP_VERDICT_NEUTRAL long 2
+const FP_VERDICT_REGRESSED long 3
+
+fn fp_target_us_for_hz hz ulong to ulong
+if eq hz 40
+ret ulong 25000
+end
+if eq hz 45
+ret ulong 22222
+end
+if eq hz 60
+ret ulong 16666
+end
+if eq hz 90
+ret ulong 11111
+end
+ret ulong 0
+end
+
+note Just-in-time pre-acquire sleep duration in microseconds (minimizes input-to-photon latency)
+fn fp_jit_sleep_us target_us ulong work_us ulong margin_us ulong to ulong
+need = add work_us margin_us
+if ge need target_us
+ret ulong 0
+end
+ret sub target_us need
+end
+
+fn fp_sort_u64 arr edit ulong * n ulong to void
+i = ulong 1
+while lt i n bound 257
+key = get arr i
+j = i
+while gt j 0 bound 257
+prev = get arr sub j 1
+if gt prev key
+put arr j prev
+j = sub j 1
+else
+break
+end
+end
+put arr j key
+i = add i 1
+end
+end
+
+fn fp_pct_idx n ulong pct ulong to ulong
+num = add mul pct n 99
+rank = div num 100
+if eq rank 0
+ret ulong 0
+end
+idx = sub rank 1
+if ge idx n
+ret sub n 1
+end
+ret idx
+end
+
+note Convert mean frametime (us) to FPS * 10 (fixed-point 1 decimal place)
+fn fp_us_to_fps_x10 mean_us ulong to ulong
+if eq mean_us 0
+ret ulong 0
+end
+ret div ulong 10000000 mean_us
+end
+
+note Compute average FPS * 10 across the worst k frames (sorted ascending in scr[0..n))
+fn fp_worst_fps_x10 scr view ulong 256 n ulong k ulong to ulong
+kk = k
+if eq kk 0
+kk = ulong 1
+end
+if gt kk n
+kk = n
+end
+acc = ulong 0
+for j ulong kk bound 257
+acc = add acc get scr sub sub n 1 j
+end
+ret fp_us_to_fps_x10 div acc kk
+end
+
+note Compute exact integer frametime percentiles, 1%/0.1% lows, stutter>25ms, and FPS/W
+fn fp_compute_stats raw view ulong * n ulong target_hz ulong avg_mw ulong st edit PaceStats to bool
+put st ok 0
+put st n 0
+put st target_hz target_hz
+put st target_us fp_target_us_for_hz target_hz
+put st min_us 0
+put st p50_us 0
+put st p95_us 0
+put st p99_us 0
+put st low1_fps_x10 0
+put st low01_fps_x10 0
+put st avg_fps_x10 0
+put st stutter_25ms 0
+put st fps_per_w_x100 0
+put st max_us 0
+if or eq n 0 gt n FP_MAX_FRAMES
+ret false
+end
+if gt n len raw
+ret false
+end
+if eq get st target_us 0
+ret false
+end
+if eq avg_mw 0
+ret false
+end
+scr = new ulong 256 0
+tot_us = ulong 0
+stut = ulong 0
+for i ulong n bound 257
+v = get raw i
+if eq v 0
+ret false
+end
+put scr i v
+tot_us = add tot_us v
+if gt v FP_STUTTER_US
+stut = add stut 1
+end
+end
+fp_sort_u64 scr n
+put st ok 1
+put st n n
+put st min_us get scr 0
+put st max_us get scr sub n 1
+put st p50_us get scr fp_pct_idx n 50
+put st p95_us get scr fp_pct_idx n 95
+put st p99_us get scr fp_pct_idx n 99
+put st stutter_25ms stut
+avg_fps = fp_us_to_fps_x10 div tot_us n
+put st avg_fps_x10 avg_fps
+put st low1_fps_x10 fp_worst_fps_x10 scr n div add n 99 100
+put st low01_fps_x10 fp_worst_fps_x10 scr n div add n 999 1000
+put st fps_per_w_x100 div mul avg_fps 10000 avg_mw
+ret true
+end
+
+fn fp_gain_pm a ulong b ulong higher_better bool to long
+if eq a 0
+ret 0
+end
+diff = sub long a long b
+if higher_better
+diff = sub long b long a
+end
+ret div mul diff 1000 long a
+end
+
+note Paired A/B frametime comparator: positive gain_pm = Arm B better than Arm A (permille)
+fn fp_compare_ab sa view PaceStats sb view PaceStats cmp edit PaceABCompare to void
+put cmp p50_gain_pm 0
+put cmp p99_gain_pm 0
+put cmp low1_gain_pm 0
+put cmp stutter_delta 0
+put cmp fpw_gain_pm 0
+put cmp verdict FP_VERDICT_INVALID
+if or eq get sa ok 0 eq get sb ok 0
+ret
+end
+if ne get sa n get sb n
+ret
+end
+if eq get sa p50_us 0
+ret
+end
+if eq get sa p99_us 0
+ret
+end
+if eq get sa low1_fps_x10 0
+ret
+end
+p50_g = fp_gain_pm get sa p50_us get sb p50_us false
+p99_g = fp_gain_pm get sa p99_us get sb p99_us false
+l1_g = fp_gain_pm get sa low1_fps_x10 get sb low1_fps_x10 true
+st_d = sub long get sb stutter_25ms long get sa stutter_25ms
+put cmp p50_gain_pm p50_g
+put cmp p99_gain_pm p99_g
+put cmp low1_gain_pm l1_g
+put cmp stutter_delta st_d
+put cmp fpw_gain_pm fp_gain_pm get sa fps_per_w_x100 get sb fps_per_w_x100 true
+note Zero-snake-oil rule: ANY regression in stutters, p99 (>2% worse), or 1% low (>2% worse) -> REGRESSED
+if gt st_d 0
+put cmp verdict FP_VERDICT_REGRESSED
+ret
+end
+if or lt p99_g -20 lt l1_g -20
+put cmp verdict FP_VERDICT_REGRESSED
+ret
+end
+if ge p50_g -20
+if or ge p99_g 50 or ge l1_g 50 lt st_d 0
+put cmp verdict FP_VERDICT_IMPROVED
+ret
+end
+end
+put cmp verdict FP_VERDICT_NEUTRAL
+end
+
+note Populate deterministic 200-frame baseline (unpaced + traversal stutters) vs paced Arm B
+fn fp_fill_ab_samples hz ulong arm_a edit ulong 200 arm_b edit ulong 200 to void
+tgt = fp_target_us_for_hz hz
+if eq tgt 0
+tgt = ulong 25000
+end
+for i ulong 200
+jitter = mul rem mul i 37 11 420
+ft_a = add tgt jitter
+if eq rem i 20 7
+note Unpaced shader/MicroSD traversal spike (+14.5 ms)
+ft_a = add tgt 14500
+else
+if eq rem i 50 3
+note Major stall (+22.0 ms)
+ft_a = add tgt 22000
+end
+end
+put arm_a i ft_a
+note Arm B: JIT frame pacing + Arboris prefetch smooths jitter & eliminates traversal spikes
+jit_b = mul rem mul i 13 5 90
+ft_b = add sub tgt 400 jit_b
+if eq rem i 50 3
+ft_b = tgt
+end
+put arm_b i ft_b
+end
+end
+
+text fp_m_t1 "PACE_T1_jit_targets_40_45_60_90hz"
+text fp_m_t2 "PACE_T2_ab_comparator_improved_zero_stutter"
+text fp_m_t3 "PACE_T3_snake_oil_regression_mutant_caught"
+
+fn fp_test_t1 to bool
+if ne fp_target_us_for_hz 40 25000
+ret false
+end
+if ne fp_target_us_for_hz 45 22222
+ret false
+end
+if ne fp_target_us_for_hz 60 16666
+ret false
+end
+if ne fp_target_us_for_hz 90 11111
+ret false
+end
+if ne fp_target_us_for_hz 77 0
+ret false
+end
+if ne fp_jit_sleep_us 25000 18000 FP_JIT_MARGIN_US 6200
+ret false
+end
+if ne fp_jit_sleep_us 16666 17000 FP_JIT_MARGIN_US 0
+ret false
+end
+ret true
+end
+
+fn fp_test_t2 to bool
+arm_a = new ulong 200 0
+arm_b = new ulong 200 0
+fp_fill_ab_samples 40 arm_a arm_b
+sa = new PaceStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+sb = new PaceStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+if not fp_compute_stats arm_a 200 40 15000 sa
+ret false
+end
+if not fp_compute_stats arm_b 200 40 12800 sb
+ret false
+end
+cmp = new PaceABCompare 0 0 0 0 0 0
+fp_compare_ab sa sb cmp
+if ne get cmp verdict FP_VERDICT_IMPROVED
+ret false
+end
+if le get cmp p99_gain_pm 200
+ret false
+end
+if ge get cmp stutter_delta 0
+ret false
+end
+if le get cmp fpw_gain_pm 100
+ret false
+end
+ret true
+end
+
+fn fp_test_t3 to bool
+note Snake-oil negative control: swap A and B so candidate is strictly worse -> MUST return REGRESSED
+arm_a = new ulong 200 0
+arm_b = new ulong 200 0
+fp_fill_ab_samples 60 arm_a arm_b
+sa = new PaceStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+sb = new PaceStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+if not fp_compute_stats arm_b 200 60 14000 sa
+ret false
+end
+if not fp_compute_stats arm_a 200 60 15000 sb
+ret false
+end
+cmp = new PaceABCompare 0 0 0 0 0 0
+fp_compare_ab sa sb cmp
+if ne get cmp verdict FP_VERDICT_REGRESSED
+ret false
+end
+ret true
+end
+
+fn fp_run_tests to long
+p = long 0
+p = add p op_report fp_test_t1 fp_m_t1
+p = add p op_report fp_test_t2 fp_m_t2
+p = add p op_report fp_test_t3 fp_m_t3
+ret p
+end

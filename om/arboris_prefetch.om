@@ -1,0 +1,338 @@
+note SPDX-License-Identifier: Apache-2.0
+note om/arboris_prefetch.om
+note Pure seeded OM-2 Space-Saving co-activation predictor for .pak/.ucas/MicroSD chunk streaming
+note with a strict 16 GB unified-RAM VRAM-headroom cap (prevents VRAM eviction/OOM on Steam Deck).
+note Derived from bridge/tensorfold-omega/tf_omega_unit.om Space-Saving table design.
+
+const AP_MAX_CHUNKS ulong 256
+const AP_MAX_SLOTS ulong 8
+const AP_TAB_LEN ulong 2048
+const AP_MAX_PREFETCH_MB ulong 512
+const AP_NONE uint 0xffffffff
+
+note Global Space-Saving co-activation table: 256 chunks * 8 slots, packed (count << 16) | tgt
+global g_arb_tab uint 2048
+
+fn ap_pack_edge cnt ulong tgt ulong to uint
+ret or shl uint cnt 16 uint tgt
+end
+
+fn ap_init to void
+for i ulong 2048
+put g_arb_tab i uint 0
+end
+end
+
+note Compute strict unified-RAM prefetch budget in KB without risking VRAM eviction or OOM
+fn ap_vram_budget_kb cfg view PrefetchCfg to ulong
+tot = get cfg total_ram_mb
+used = get cfg vram_used_mb
+resv = get cfg vram_reserve_mb
+need = add used resv
+if ge need tot
+ret ulong 0
+end
+free_mb = sub tot need
+cap_mb = div free_mb 4
+if gt cap_mb AP_MAX_PREFETCH_MB
+cap_mb = AP_MAX_PREFETCH_MB
+end
+ret mul cap_mb 1024
+end
+
+fn ap_halve_row base ulong n_slots ulong to void
+for h ulong n_slots bound 9
+idx = add base h
+e = get g_arb_tab idx
+c = ulong shr e 16
+if gt c 1
+put g_arb_tab idx ap_pack_edge shr c 1 ulong and e 65535
+else
+put g_arb_tab idx uint 0
+end
+end
+end
+
+fn ap_insert_edge base ulong n_slots ulong tgt ulong decay_at ulong to void
+empty_i = n_slots
+min_i = ulong 0
+min_c = ulong 0xffffffff
+for h ulong n_slots bound 9
+idx = add base h
+e = get g_arb_tab idx
+c = ulong shr e 16
+if eq c 0
+if eq empty_i n_slots
+empty_i = h
+end
+else
+if eq ulong and e 65535 tgt
+nc = add c 1
+put g_arb_tab idx ap_pack_edge nc tgt
+if ge nc decay_at
+ap_halve_row base n_slots
+end
+ret
+end
+if lt c min_c
+min_c = c
+min_i = h
+end
+end
+end
+if lt empty_i n_slots
+put g_arb_tab add base empty_i ap_pack_edge 1 tgt
+ret
+end
+nc = add min_c 1
+put g_arb_tab add base min_i ap_pack_edge nc tgt
+if ge nc decay_at
+ap_halve_row base n_slots
+end
+end
+
+note Observe transition prev_chunk -> next_chunk in .pak/.ucas streaming sequence
+fn ap_observe cfg view PrefetchCfg prev_chunk ulong next_chunk ulong to bool
+nc = get cfg n_chunks
+ns = get cfg n_slots
+da = get cfg decay_at
+if or eq nc 0 gt nc AP_MAX_CHUNKS
+ret false
+end
+if or eq ns 0 gt ns AP_MAX_SLOTS
+ret false
+end
+if lt da 2
+ret false
+end
+if or ge prev_chunk nc ge next_chunk nc
+ret false
+end
+base = mul prev_chunk ns
+ap_insert_edge base ns next_chunk da
+ret true
+end
+
+fn ap_select_top cand_id view ulong 8 cand_sc edit ulong 8 cn ulong want ulong out_ids edit uint 8 to ulong
+out_n = cn
+if gt out_n want
+out_n = want
+end
+for p ulong out_n bound 9
+best = ulong 0
+best_sc = ulong 0
+for k ulong cn bound 9
+sc = get cand_sc k
+if gt sc best_sc
+best_sc = sc
+best = k
+end
+end
+if eq best_sc 0
+ret p
+end
+put out_ids p uint get cand_id best
+put cand_sc best 0
+end
+ret out_n
+end
+
+fn ap_scan_cands cfg view PrefetchCfg cur_chunk ulong cand_id edit ulong 8 cand_sc edit ulong 8 to ulong
+cn = ulong 0
+base = mul cur_chunk get cfg n_slots
+for h ulong get cfg n_slots bound 9
+e = get g_arb_tab add base h
+c = ulong shr e 16
+if gt c 0
+tgt = ulong and e 65535
+if lt tgt get cfg n_chunks
+put cand_id cn tgt
+put cand_sc cn c
+cn = add cn 1
+end
+end
+end
+ret cn
+end
+
+note Predict top-K next .pak/.ucas chunks strictly capped by remaining unified-RAM VRAM headroom
+fn ap_predict_capped cfg view PrefetchCfg cur_chunk ulong used_pf_kb ulong out_ids edit uint 8 to ulong
+for p ulong 8
+put out_ids p AP_NONE
+end
+if or eq get cfg n_chunks 0 gt get cfg n_chunks AP_MAX_CHUNKS
+ret ulong 0
+end
+if or eq get cfg n_slots 0 gt get cfg n_slots AP_MAX_SLOTS
+ret ulong 0
+end
+if or eq get cfg top_k 0 gt get cfg top_k 8
+ret ulong 0
+end
+if or eq get cfg chunk_kb 0 ge cur_chunk get cfg n_chunks
+ret ulong 0
+end
+bud_kb = ap_vram_budget_kb cfg
+if le bud_kb used_pf_kb
+ret ulong 0
+end
+want = div sub bud_kb used_pf_kb get cfg chunk_kb
+if eq want 0
+ret ulong 0
+end
+if gt want get cfg top_k
+want = get cfg top_k
+end
+cand_id = new ulong 8 0
+cand_sc = new ulong 8 0
+cn = ap_scan_cands cfg cur_chunk cand_id cand_sc
+ret ap_select_top cand_id cand_sc cn want out_ids
+end
+
+note Count raw unconstrained co-activation predictions for a chunk (for VRAM cap accounting)
+fn ap_count_raw_preds cfg view PrefetchCfg cur_chunk ulong to ulong
+nc = get cfg n_chunks
+ns = get cfg n_slots
+tk = get cfg top_k
+if or ge cur_chunk nc or eq ns 0 gt ns AP_MAX_SLOTS
+ret ulong 0
+end
+base = mul cur_chunk ns
+cnt = ulong 0
+for h ulong ns bound 9
+e = get g_arb_tab add base h
+if gt ulong shr e 16 0
+cnt = add cnt 1
+end
+end
+if gt cnt tk
+cnt = tk
+end
+ret cnt
+end
+
+fn ap_pred_contains pred view uint 8 cur ulong to bool
+for k ulong 8
+if eq ulong get pred k cur
+ret true
+end
+end
+ret false
+end
+
+fn ap_sim_step cfg view PrefetchCfg prev ulong cur ulong has_prev bool pred edit uint 8 st edit PrefetchStats to void
+if has_prev
+if ap_observe cfg prev cur
+put st observed add get st observed 1
+end
+if ap_pred_contains pred cur
+put st hits add get st hits 1
+else
+put st misses add get st misses 1
+end
+end
+raw_n = ap_count_raw_preds cfg cur
+adm = ap_predict_capped cfg cur get st prefetched_kb pred
+put st predicted add get st predicted raw_n
+put st admitted add get st admitted adm
+if gt raw_n adm
+put st capped_vram add get st capped_vram sub raw_n adm
+end
+pf_kb = add get st prefetched_kb mul adm get cfg chunk_kb
+if gt pf_kb get st budget_kb
+pf_kb = get st budget_kb
+end
+put st prefetched_kb pf_kb
+end
+
+note Deterministic .pak/.ucas/MicroSD multi-zone corridor traversal simulation
+fn ap_sim_traversal cfg view PrefetchCfg st edit PrefetchStats to void
+ap_init
+put st observed 0
+put st predicted 0
+put st admitted 0
+put st capped_vram 0
+put st hits 0
+put st misses 0
+put st prefetched_kb 0
+put st budget_kb ap_vram_budget_kb cfg
+pred = new uint 8 0
+for i ulong 8
+put pred i AP_NONE
+end
+prev = ulong 0
+for pass ulong 4
+for step ulong 24
+cur = step
+if eq rem step 4 3
+cur = add 32 div step 4
+end
+ap_sim_step cfg prev cur gt add mul pass 24 step 0 pred st
+prev = cur
+end
+end
+end
+
+text ap_m_t1 "ARB_T1_pak_ucas_coactivation_hits"
+text ap_m_t2 "ARB_T2_16gb_unified_vram_headroom_cap"
+text ap_m_t3 "ARB_T3_vram_pressure_fail_closed_zero_oom"
+
+fn ap_test_t1 to bool
+cfg = new PrefetchCfg 16384 6144 2048 4096 64 8 4 64
+st = new PrefetchStats 0 0 0 0 0 0 0 0
+ap_sim_traversal cfg st
+if lt get st observed 90
+ret false
+end
+if lt get st hits 55
+ret false
+end
+if gt get st prefetched_kb get st budget_kb
+ret false
+end
+ret true
+end
+
+fn ap_test_t2 to bool
+note 16 GB Steam Deck with 12 GB VRAM used + 2 GB reserve -> 2 GB free -> 512 MB cap
+cfg = new PrefetchCfg 16384 12288 2048 4096 64 8 4 64
+bud = ap_vram_budget_kb cfg
+if ne bud 524288
+ret false
+end
+note Tight headroom: 16 GB total, 14.0 GB VRAM used, 2.0 GB reserve -> 0 KB budget
+cfg2 = new PrefetchCfg 16384 14336 2048 4096 64 8 4 64
+bud2 = ap_vram_budget_kb cfg2
+if ne bud2 0
+ret false
+end
+ret true
+end
+
+fn ap_test_t3 to bool
+note High-VRAM-pressure negative control: 15 GB VRAM + 2 GB reserve > 16 GB RAM -> 0 prefetches
+cfg = new PrefetchCfg 16384 15360 2048 4096 64 8 4 64
+st = new PrefetchStats 0 0 0 0 0 0 0 0
+ap_sim_traversal cfg st
+if ne get st budget_kb 0
+ret false
+end
+if ne get st admitted 0
+ret false
+end
+if ne get st prefetched_kb 0
+ret false
+end
+if eq get st capped_vram 0
+ret false
+end
+ret true
+end
+
+fn ap_run_tests to long
+p = long 0
+p = add p op_report ap_test_t1 ap_m_t1
+p = add p op_report ap_test_t2 ap_m_t2
+p = add p op_report ap_test_t3 ap_m_t3
+ret p
+end

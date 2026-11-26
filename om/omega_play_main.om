@@ -1,0 +1,901 @@
+note SPDX-License-Identifier: Apache-2.0
+note om/omega_play_main.om
+note Unified pure-Omega CLI binary for omega-play (Steam Deck LCD/OLED, ROG Ally/Legion Go, Linux/SteamOS).
+note Subcommands: probe | plan | prefetch-sim | pace-ab | gate
+note Strictly DRY_RUN_READONLY (hw_writes=0); refuses --apply fail-closed with exit code 2.
+note Compiles deterministically for BOTH AArch64 and target x86linux.
+
+note CLI parsed state slots:
+note 0=profile  1=watts_mw  2=watts_set  3=tceil_mc  4=tceil_set  5=tau
+note 6=tdie_mc  7=tsink_mc  8=burst_mw   9=burst_sec 10=topo      11=topo_set
+note 12=hz      13=bias     14=want_apply 15=want_help
+note 16=ram_mb  17=vram_mb  18=watts_a_mw 19=watts_b_mw
+global g_pcli long 20
+global g_parg uchar 128
+
+text pm_cmd_probe "probe"
+text pm_cmd_plan "plan"
+text pm_cmd_pf "prefetch-sim"
+text pm_cmd_pace "pace-ab"
+text pm_cmd_gate "gate"
+text pm_cmd_help "--help"
+text pm_cmd_h "-h"
+
+text pm_f_profile "--profile"
+text pm_f_watts "--watts"
+text pm_f_tceil "--tceil"
+text pm_f_tau "--tau"
+text pm_f_tdie "--tdie-mc"
+text pm_f_tsink "--tsink-mc"
+text pm_f_bmw "--burst-mw"
+text pm_f_bsec "--burst-sec"
+text pm_f_topo "--topo"
+text pm_f_hz "--hz"
+text pm_f_bias "--bias"
+text pm_f_apply "--apply"
+text pm_f_ram "--ram-mb"
+text pm_f_vram "--vram-mb"
+text pm_f_wa "--watts-a"
+text pm_f_wb "--watts-b"
+
+text pm_p_lcd "deck-lcd"
+text pm_p_oled "deck-oled"
+text pm_p_ally "ally"
+text pm_p_desk "desktop"
+
+text pm_t_deck "deck"
+text pm_t_x3d "x3d"
+text pm_t_hyb "hybrid"
+text pm_t_arm "arm"
+
+text pm_b_bal "balanced"
+text pm_b_gpu "gpu"
+text pm_b_cpu "cpu"
+
+text pm_sys_dmi "/sys/devices/virtual/dmi/id/product_name"
+text pm_sys_cpu "/sys/devices/system/cpu/online"
+text pm_sys_tz_pre "/sys/class/thermal/thermal_zone"
+text pm_sys_tz_suf "/temp"
+
+text pm_usage "usage: omega-play <probe|plan|prefetch-sim|pace-ab|gate>\n  probe         Read-only host probe (DMI, CPUs, thermal zones; hw_writes=0)\n  plan          [--profile deck-lcd|deck-oled|ally|desktop] [--watts W] [--tceil C]\n                [--tau S] [--tdie-mc MC] [--tsink-mc MC] [--burst-mw MW] [--burst-sec S]\n                [--topo deck|x3d|hybrid|arm] [--hz 40|45|60|90] [--bias balanced|gpu|cpu]\n                (strictly DRY_RUN_READONLY, hw_writes=0; --apply refused exit 2)\n  prefetch-sim  [--ram-mb MB] [--vram-mb MB]  Arboris .pak/.ucas VRAM-capped simulation\n  pace-ab       [--hz 40|45|60|90] [--watts-a MW] [--watts-b MW]  Paired A/B comparator\n  gate          Run full internal CBF + Arboris + Sched + FramePace verification suite\n"
+
+text pm_err_cmd "omega-play: unknown subcommand (use probe, plan, prefetch-sim, pace-ab, or gate)\n"
+text pm_err_arg "omega-play: invalid or missing argument\n"
+text pm_err_apply "omega-play: --apply REFUSED (Stage-1 DRY_RUN_READONLY build; physical APU/EC/sysfs writes require Stage-2 hardware qualification; hw_writes=0)\n"
+
+text pm_pr_hdr "OMEGA-PLAY PROBE actuator_mode=DRY_RUN_READONLY hw_writes=0 abi=OMEGA_ABI_2.0\n"
+text pm_pr_dmi "HOST dmi_product="
+text pm_pr_unk "unknown"
+text pm_pr_cpu " cpus_online="
+text pm_pr_tz " thermal_zones_readable="
+text pm_pr_t0 " t0_mc="
+
+text pm_pl_hdr "OMEGA-PLAY PLAN actuator_mode=DRY_RUN_READONLY hw_writes=0 profile="
+text pm_pl_pol "POLICY budget_mw="
+text pm_pl_hcap " profile_hard_max_mw="
+text pm_pl_gcap " gpu_hard_max_mw="
+text pm_pl_tc " t_ceil_mc="
+text pm_pl_tau " tau_s="
+text pm_pl_st "THERMAL t_die_mc="
+text pm_pl_ts " t_sink_mc="
+text pm_pl_ta " t_amb_mc="
+text pm_pl_pc " PRECOOL active="
+text pm_pl_pf " fan_pct="
+text pm_pl_tr " trough_mw="
+text pm_pl_cbf "CBF_SAFE p_gpu_mw="
+text pm_pl_pcpu " p_cpu_mw="
+text pm_pl_punc " p_unc_mw="
+text pm_pl_ptot " p_total_mw="
+text pm_pl_fan " fan_pct="
+text pm_pl_fc " fail_closed="
+text pm_pl_cl " clamped="
+text pm_pl_bar "BARRIER h_mc="
+text pm_pl_dt " dt_die_mc="
+text pm_pl_tdn " t_die_next_mc="
+text pm_pl_tsn " t_sink_next_mc="
+text pm_pl_sc "SCHED topo="
+text pm_pl_gm " game_mask="
+text pm_pl_bm " bg_mask="
+text pm_pl_rc " render_cpu="
+text pm_pl_mc " main_cpu="
+text pm_pl_ac " audio_cpu="
+text pm_pl_fp "PACE target_hz="
+text pm_pl_tu " target_us="
+text pm_pl_js " jit_sleep_at_70pct_us="
+
+text pm_pf_hdr "OMEGA-PLAY PREFETCH-SIM actuator_mode=DRY_RUN_READONLY hw_writes=0\n"
+text pm_pf_cfg "UNIFIED_RAM total_mb="
+text pm_pf_vr " vram_used_mb="
+text pm_pf_rs " vram_reserve_mb="
+text pm_pf_bk " prefetch_budget_kb="
+text pm_pf_st "ARBORIS observed="
+text pm_pf_pr " predicted="
+text pm_pf_ad " admitted="
+text pm_pf_cp " capped_vram="
+text pm_pf_ht " hits="
+text pm_pf_ms " misses="
+text pm_pf_pk " prefetched_kb="
+
+text pm_ab_hdr "OMEGA-PLAY PACE-AB actuator_mode=DRY_RUN_READONLY hw_writes=0 target_hz="
+text pm_ab_a "ARM_A_BASELINE "
+text pm_ab_b "ARM_B_OMEGA    "
+text pm_ab_p50 "p50_us="
+text pm_ab_p95 " p95_us="
+text pm_ab_p99 " p99_us="
+text pm_ab_l1 " low1_fps="
+text pm_ab_l01 " low01_fps="
+text pm_ab_avg " avg_fps="
+text pm_ab_st " stutter_gt25ms="
+text pm_ab_fw " fps_per_w="
+text pm_ab_cmp "COMPARE p50_gain_pm="
+text pm_ab_g99 " p99_gain_pm="
+text pm_ab_gl1 " low1_gain_pm="
+text pm_ab_sd " stutter_delta="
+text pm_ab_gfw " fpw_gain_pm="
+text pm_ab_vd " verdict="
+text pm_v_inv "INVALID"
+text pm_v_imp "IMPROVED"
+text pm_v_neu "NEUTRAL"
+text pm_v_reg "REGRESSED"
+
+text pm_g_pass "GATE PASS omega-play checks="
+text pm_g_fail "GATE FAIL omega-play passed="
+text pm_g_of "/"
+text pm_g_tail " hw_writes=0\n"
+
+fn pm_read_arg idx int to ulong
+if lt idx 0
+ret ulong 0
+end
+n = argread ulong idx g_parg 0 120
+if lt n 0
+ret ulong 0
+end
+ret ulong n
+end
+
+fn pm_arg_eq idx int lit view uchar * to bool
+n = pm_read_arg idx
+if eq n 0
+ret false
+end
+tmp = new uchar 128 0
+for i ulong n bound 128
+put tmp i get g_parg i
+end
+ret op_eq_view part tmp 0 n lit
+end
+
+fn pm_arg_i64 idx int to long
+n = pm_read_arg idx
+if eq n 0
+put g_op_meta 15 0
+ret 0
+end
+tmp = new uchar 128 0
+for i ulong n bound 128
+put tmp i get g_parg i
+end
+ret op_parse_i64 part tmp 0 n
+end
+
+fn pm_init_defaults to void
+put g_pcli 0 DECK_PROF_LCD
+put g_pcli 1 DECK_LCD_TOTAL_MAX
+put g_pcli 2 0
+put g_pcli 3 DECK_LCD_T_CEIL
+put g_pcli 4 0
+put g_pcli 5 2
+put g_pcli 6 68000
+put g_pcli 7 58000
+put g_pcli 8 0
+put g_pcli 9 0
+put g_pcli 10 SCHED_TOPO_DECK_ZEN2
+put g_pcli 11 0
+put g_pcli 12 40
+put g_pcli 13 DECK_BIAS_BALANCED
+put g_pcli 14 0
+put g_pcli 15 0
+put g_pcli 16 16384
+put g_pcli 17 6144
+put g_pcli 18 15000
+put g_pcli 19 12800
+end
+
+fn pm_scan_apply argc int to bool
+if gt argc 64
+ret false
+end
+i = int 1
+while lt i argc bound 64
+if pm_arg_eq i pm_f_apply
+ret true
+end
+i = add i 1
+end
+ret false
+end
+
+fn pm_put_prof_name p long to void
+if eq p DECK_PROF_OLED
+op_puts pm_p_oled
+ret
+end
+if eq p DECK_PROF_ALLY
+op_puts pm_p_ally
+ret
+end
+if eq p DECK_PROF_DESKTOP
+op_puts pm_p_desk
+ret
+end
+op_puts pm_p_lcd
+end
+
+fn pm_put_topo_name t long to void
+if eq t SCHED_TOPO_RYZEN_X3D
+op_puts pm_t_x3d
+ret
+end
+if eq t SCHED_TOPO_INTEL_HYBRID
+op_puts pm_t_hyb
+ret
+end
+if eq t SCHED_TOPO_ARM_BIGLITTLE
+op_puts pm_t_arm
+ret
+end
+op_puts pm_t_deck
+end
+
+fn pm_puts_trimmed_rbuf n ulong to void
+m = n
+while gt m 0 bound 512
+c = get g_op_rbuf sub m 1
+if or eq c 10 or eq c 13 eq c 32
+m = sub m 1
+else
+break
+end
+end
+if eq m 0
+op_puts pm_pr_unk
+ret
+end
+if gt m 64
+m = ulong 64
+end
+for i ulong m bound 64
+c = get g_op_rbuf i
+if and ge c 32 le c 126
+op_putb c
+else
+op_putb 95
+end
+end
+end
+
+fn pm_parse_rbuf_i64 n ulong to long
+tmp = new uchar 64 0
+ml = n
+if gt ml 64
+ml = ulong 64
+end
+for k ulong ml bound 64
+put tmp k get g_op_rbuf k
+end
+ret op_parse_i64 part tmp 0 ml
+end
+
+fn pm_run_probe argc int to int
+if gt argc 2
+if and eq argc 3 or pm_arg_eq 2 pm_cmd_help pm_arg_eq 2 pm_cmd_h
+op_puts pm_usage
+op_flush
+ret 0
+end
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+op_puts pm_pr_hdr
+op_puts pm_pr_dmi
+p1 = op_path_append 0 pm_sys_dmi
+n1 = op_read_gpath_ro p1
+if gt n1 0
+pm_puts_trimmed_rbuf ulong n1
+else
+op_puts pm_pr_unk
+end
+op_puts pm_pr_cpu
+p2 = op_path_append 0 pm_sys_cpu
+n2 = op_read_gpath_ro p2
+if gt n2 0
+pm_puts_trimmed_rbuf ulong n2
+else
+op_puts pm_pr_unk
+end
+zones_ok = long 0
+t0 = long 0
+for z ulong 4
+pz = op_path_append 0 pm_sys_tz_pre
+pz = op_path_append_u64 pz z
+pz = op_path_append pz pm_sys_tz_suf
+nz = op_read_gpath_ro pz
+if gt nz 0
+tv = pm_parse_rbuf_i64 ulong nz
+if eq get g_op_meta 15 1
+if eq zones_ok 0
+t0 = tv
+end
+zones_ok = add zones_ok 1
+end
+end
+end
+op_puts pm_pr_tz
+op_put_i64 zones_ok
+op_puts pm_pr_t0
+op_put_i64 t0
+op_puts op_t_nl
+op_flush
+ret 0
+end
+
+fn pm_parse_profile idx int to bool
+if pm_arg_eq idx pm_p_lcd
+put g_pcli 0 DECK_PROF_LCD
+ret true
+end
+if pm_arg_eq idx pm_p_oled
+put g_pcli 0 DECK_PROF_OLED
+ret true
+end
+if pm_arg_eq idx pm_p_ally
+put g_pcli 0 DECK_PROF_ALLY
+ret true
+end
+if pm_arg_eq idx pm_p_desk
+put g_pcli 0 DECK_PROF_DESKTOP
+ret true
+end
+ret false
+end
+
+fn pm_parse_topo idx int to bool
+if pm_arg_eq idx pm_t_deck
+put g_pcli 10 SCHED_TOPO_DECK_ZEN2
+put g_pcli 11 1
+ret true
+end
+if pm_arg_eq idx pm_t_x3d
+put g_pcli 10 SCHED_TOPO_RYZEN_X3D
+put g_pcli 11 1
+ret true
+end
+if pm_arg_eq idx pm_t_hyb
+put g_pcli 10 SCHED_TOPO_INTEL_HYBRID
+put g_pcli 11 1
+ret true
+end
+if pm_arg_eq idx pm_t_arm
+put g_pcli 10 SCHED_TOPO_ARM_BIGLITTLE
+put g_pcli 11 1
+ret true
+end
+ret false
+end
+
+fn pm_parse_bias idx int to bool
+if pm_arg_eq idx pm_b_bal
+put g_pcli 13 DECK_BIAS_BALANCED
+ret true
+end
+if pm_arg_eq idx pm_b_gpu
+put g_pcli 13 DECK_BIAS_GPU
+ret true
+end
+if pm_arg_eq idx pm_b_cpu
+put g_pcli 13 DECK_BIAS_CPU
+ret true
+end
+ret false
+end
+
+fn pm_parse_plan_args argc int to bool
+pm_init_defaults
+if gt argc 64
+ret false
+end
+i = int 2
+while lt i argc bound 64
+if or pm_arg_eq i pm_cmd_help pm_arg_eq i pm_cmd_h
+put g_pcli 15 1
+ret true
+end
+if ge add i 1 argc
+ret false
+end
+if pm_arg_eq i pm_f_profile
+if not pm_parse_profile add i 1
+ret false
+end
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_topo
+if not pm_parse_topo add i 1
+ret false
+end
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_bias
+if not pm_parse_bias add i 1
+ret false
+end
+i = add i 2
+continue
+end
+val = pm_arg_i64 add i 1
+if ne get g_op_meta 15 1
+ret false
+end
+if pm_arg_eq i pm_f_watts
+if or lt val -1000 gt val 1000
+ret false
+end
+put g_pcli 1 mul val 1000
+put g_pcli 2 1
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_tceil
+if or lt val -100 gt val 200
+ret false
+end
+put g_pcli 3 mul val 1000
+put g_pcli 4 1
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_tau
+if or lt val -100 gt val 3600
+ret false
+end
+put g_pcli 5 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_tdie
+if or lt val -50000 gt val 200000
+ret false
+end
+put g_pcli 6 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_tsink
+if or lt val -50000 gt val 200000
+ret false
+end
+put g_pcli 7 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_bmw
+if or lt val -1000000 gt val 1000000
+ret false
+end
+put g_pcli 8 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_bsec
+if or lt val -1000 gt val 3600
+ret false
+end
+put g_pcli 9 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_hz
+if eq fp_target_us_for_hz ulong val 0
+ret false
+end
+put g_pcli 12 val
+i = add i 2
+continue
+end
+ret false
+end
+prof = get g_pcli 0
+if eq get g_pcli 2 0
+put g_pcli 1 dc_profile_hard_total prof
+end
+if eq get g_pcli 4 0
+put g_pcli 3 dc_profile_default_tceil prof
+end
+if eq get g_pcli 11 0
+if eq prof DECK_PROF_DESKTOP
+put g_pcli 10 SCHED_TOPO_RYZEN_X3D
+else
+put g_pcli 10 SCHED_TOPO_DECK_ZEN2
+end
+end
+ret true
+end
+
+fn pm_print_plan_cbf st view DeckThermal pol view DeckPolicy pl view DeckPlan cmd view DeckCmd to void
+nxt = new DeckThermal 0 0 0
+dc_step_thermal st cmd nxt
+dt = dc_next_die_delta st get cmd p_gpu get cmd p_cpu get cmd p_unc
+op_puts pm_pl_hdr
+pm_put_prof_name get pol profile
+op_puts op_t_nl
+op_puts pm_pl_pol
+op_put_i64 get pol p_budget
+op_puts pm_pl_hcap
+op_put_i64 dc_profile_hard_total get pol profile
+op_puts pm_pl_gcap
+op_put_i64 dc_profile_hard_gpu get pol profile
+op_puts pm_pl_tc
+op_put_i64 get pol t_ceil
+op_puts pm_pl_tau
+op_put_i64 get pol tau
+op_puts op_t_nl
+op_puts pm_pl_st
+op_put_i64 get st t_die
+op_puts pm_pl_ts
+op_put_i64 get st t_sink
+op_puts pm_pl_ta
+op_put_i64 get st t_amb
+op_puts pm_pl_pc
+op_put_i64 get pl precool_active
+op_puts pm_pl_pf
+op_put_i64 get pl precool_fan
+op_puts pm_pl_tr
+op_put_i64 get pl trough_mw
+op_puts op_t_nl
+op_puts pm_pl_cbf
+op_put_i64 get cmd p_gpu
+op_puts pm_pl_pcpu
+op_put_i64 get cmd p_cpu
+op_puts pm_pl_punc
+op_put_i64 get cmd p_unc
+op_puts pm_pl_ptot
+op_put_i64 add add get cmd p_gpu get cmd p_cpu get cmd p_unc
+op_puts pm_pl_fan
+op_put_i64 get cmd fan_pct
+op_puts pm_pl_fc
+op_put_i64 get cmd fail_closed
+op_puts pm_pl_cl
+op_put_i64 get cmd clamped
+op_puts op_t_nl
+op_puts pm_pl_bar
+op_put_i64 dc_barrier_h get pol t_ceil get st t_die get pol tau dt
+op_puts pm_pl_dt
+op_put_i64 dt
+op_puts pm_pl_tdn
+op_put_i64 get nxt t_die
+op_puts pm_pl_tsn
+op_put_i64 get nxt t_sink
+op_puts op_t_nl
+end
+
+fn pm_print_plan_sched_pace topo long hz ulong to void
+sp = new SchedPlan 0 0 0 0 0 0 0 0 0 0 0
+if sp_plan_topology topo 1 sp
+op_puts pm_pl_sc
+pm_put_topo_name get sp topo
+op_puts pm_pl_gm
+op_put_hex64 get sp game_mask
+op_puts pm_pl_bm
+op_put_hex64 get sp bg_mask
+op_puts pm_pl_rc
+op_put_i64 get sp render_cpu
+op_puts pm_pl_mc
+op_put_i64 get sp main_cpu
+op_puts pm_pl_ac
+op_put_i64 get sp audio_cpu
+op_puts op_t_nl
+end
+tus = fp_target_us_for_hz hz
+op_puts pm_pl_fp
+op_put_u64 hz
+op_puts pm_pl_tu
+op_put_u64 tus
+op_puts pm_pl_js
+op_put_u64 fp_jit_sleep_us tus div mul tus 70 100 FP_JIT_MARGIN_US
+op_puts op_t_nl
+end
+
+fn pm_run_plan argc int to int
+if not pm_parse_plan_args argc
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+if eq get g_pcli 15 1
+op_puts pm_usage
+op_flush
+ret 0
+end
+prof = get g_pcli 0
+st = new DeckThermal get g_pcli 6 get g_pcli 7 25000
+pol = new DeckPolicy prof get g_pcli 1 dc_profile_hard_gpu prof get g_pcli 3 get g_pcli 5
+pl = new DeckPlan 0 0 0 0 0 0 0
+cmd = new DeckCmd 0 0 0 0 0 0
+dc_allocate_game_watts pol get g_pcli 13 pl
+dc_apply_precool st pol get g_pcli 8 get g_pcli 9 pl
+dc_filter_plan st pol pl cmd
+pm_print_plan_cbf st pol pl cmd
+pm_print_plan_sched_pace get g_pcli 10 ulong get g_pcli 12
+op_flush
+if ne get cmd fail_closed 0
+ret 1
+end
+ret 0
+end
+
+fn pm_run_prefetch argc int to int
+pm_init_defaults
+if gt argc 64
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+i = int 2
+while lt i argc bound 64
+if or pm_arg_eq i pm_cmd_help pm_arg_eq i pm_cmd_h
+op_puts pm_usage
+op_flush
+ret 0
+end
+if ge add i 1 argc
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+val = pm_arg_i64 add i 1
+if or ne get g_op_meta 15 1 lt val 0
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+if pm_arg_eq i pm_f_ram
+put g_pcli 16 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_vram
+put g_pcli 17 val
+i = add i 2
+continue
+end
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+cfg = new PrefetchCfg ulong get g_pcli 16 ulong get g_pcli 17 2048 4096 64 8 4 64
+st = new PrefetchStats 0 0 0 0 0 0 0 0
+ap_sim_traversal cfg st
+op_puts pm_pf_hdr
+op_puts pm_pf_cfg
+op_put_u64 get cfg total_ram_mb
+op_puts pm_pf_vr
+op_put_u64 get cfg vram_used_mb
+op_puts pm_pf_rs
+op_put_u64 get cfg vram_reserve_mb
+op_puts pm_pf_bk
+op_put_u64 get st budget_kb
+op_puts op_t_nl
+op_puts pm_pf_st
+op_put_u64 get st observed
+op_puts pm_pf_pr
+op_put_u64 get st predicted
+op_puts pm_pf_ad
+op_put_u64 get st admitted
+op_puts pm_pf_cp
+op_put_u64 get st capped_vram
+op_puts pm_pf_ht
+op_put_u64 get st hits
+op_puts pm_pf_ms
+op_put_u64 get st misses
+op_puts pm_pf_pk
+op_put_u64 get st prefetched_kb
+op_puts op_t_nl
+op_flush
+ret 0
+end
+
+fn pm_print_pace_line lbl view uchar * st view PaceStats to void
+op_puts lbl
+op_puts pm_ab_p50
+op_put_u64 get st p50_us
+op_puts pm_ab_p95
+op_put_u64 get st p95_us
+op_puts pm_ab_p99
+op_put_u64 get st p99_us
+op_puts pm_ab_l1
+op_put_fixed1 get st low1_fps_x10
+op_puts pm_ab_l01
+op_put_fixed1 get st low01_fps_x10
+op_puts pm_ab_avg
+op_put_fixed1 get st avg_fps_x10
+op_puts pm_ab_st
+op_put_u64 get st stutter_25ms
+op_puts pm_ab_fw
+op_put_fixed2 get st fps_per_w_x100
+op_puts op_t_nl
+end
+
+fn pm_run_pace_ab argc int to int
+pm_init_defaults
+if gt argc 64
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+i = int 2
+while lt i argc bound 64
+if or pm_arg_eq i pm_cmd_help pm_arg_eq i pm_cmd_h
+op_puts pm_usage
+op_flush
+ret 0
+end
+if ge add i 1 argc
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+val = pm_arg_i64 add i 1
+if or ne get g_op_meta 15 1 le val 0
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+if pm_arg_eq i pm_f_hz
+if eq fp_target_us_for_hz ulong val 0
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+put g_pcli 12 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_wa
+put g_pcli 18 val
+i = add i 2
+continue
+end
+if pm_arg_eq i pm_f_wb
+put g_pcli 19 val
+i = add i 2
+continue
+end
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+hz = ulong get g_pcli 12
+arm_a = new ulong 200 0
+arm_b = new ulong 200 0
+fp_fill_ab_samples hz arm_a arm_b
+sa = new PaceStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+sb = new PaceStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+oka = fp_compute_stats arm_a 200 hz ulong get g_pcli 18 sa
+okb = fp_compute_stats arm_b 200 hz ulong get g_pcli 19 sb
+if or not oka not okb
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+cmp = new PaceABCompare 0 0 0 0 0 0
+fp_compare_ab sa sb cmp
+op_puts pm_ab_hdr
+op_put_u64 hz
+op_puts op_t_nl
+pm_print_pace_line pm_ab_a sa
+pm_print_pace_line pm_ab_b sb
+op_puts pm_ab_cmp
+op_put_i64 get cmp p50_gain_pm
+op_puts pm_ab_g99
+op_put_i64 get cmp p99_gain_pm
+op_puts pm_ab_gl1
+op_put_i64 get cmp low1_gain_pm
+op_puts pm_ab_sd
+op_put_i64 get cmp stutter_delta
+op_puts pm_ab_gfw
+op_put_i64 get cmp fpw_gain_pm
+op_puts pm_ab_vd
+vd = get cmp verdict
+if eq vd FP_VERDICT_IMPROVED
+op_puts pm_v_imp
+else
+if eq vd FP_VERDICT_NEUTRAL
+op_puts pm_v_neu
+else
+if eq vd FP_VERDICT_REGRESSED
+op_puts pm_v_reg
+else
+op_puts pm_v_inv
+end
+end
+end
+op_puts op_t_nl
+op_flush
+ret 0
+end
+
+fn pm_run_gate argc int to int
+if gt argc 2
+if and eq argc 3 or pm_arg_eq 2 pm_cmd_help pm_arg_eq 2 pm_cmd_h
+op_puts pm_usage
+op_flush
+ret 0
+end
+op_puts pm_err_arg
+op_flush_fd 2
+ret 1
+end
+p = long 0
+p = add p dc_run_tests
+p = add p ap_run_tests
+p = add p sp_run_tests
+p = add p fp_run_tests
+total = long 15
+if eq p total
+op_puts pm_g_pass
+op_put_i64 p
+op_puts pm_g_of
+op_put_i64 total
+op_puts pm_g_tail
+op_flush
+ret 0
+end
+op_puts pm_g_fail
+op_put_i64 p
+op_puts pm_g_of
+op_put_i64 total
+op_puts pm_g_tail
+op_flush
+ret 1
+end
+
+fn main to int
+ac = int argcnt
+if pm_scan_apply ac
+op_puts pm_err_apply
+op_flush_fd 2
+ret 2
+end
+if lt ac 2
+op_puts pm_usage
+op_flush
+ret 0
+end
+if or pm_arg_eq 1 pm_cmd_help pm_arg_eq 1 pm_cmd_h
+op_puts pm_usage
+op_flush
+ret 0
+end
+if pm_arg_eq 1 pm_cmd_probe
+ret pm_run_probe ac
+end
+if pm_arg_eq 1 pm_cmd_plan
+ret pm_run_plan ac
+end
+if pm_arg_eq 1 pm_cmd_pf
+ret pm_run_prefetch ac
+end
+if pm_arg_eq 1 pm_cmd_pace
+ret pm_run_pace_ab ac
+end
+if pm_arg_eq 1 pm_cmd_gate
+ret pm_run_gate ac
+end
+op_puts pm_err_cmd
+op_flush_fd 2
+ret 1
+end

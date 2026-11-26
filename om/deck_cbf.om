@@ -1,0 +1,978 @@
+note SPDX-License-Identifier: Apache-2.0
+note om/deck_cbf.om
+note Pure seeded OM-2 thermal & CPU<->GPU Watt-budget CBF governor for Steam Deck LCD/OLED,
+note ROG Ally / Legion Go (28 W handheld), and Linux/SteamOS Desktop profiles.
+note Exact 1:1 fixed-point mirror of proof/DeckCBF.lean.
+note Strictly DRY_RUN_READONLY (hw_writes=0) by default; --apply refused fail-closed.
+note
+note Shared structs MUST precede the first fn in concatenated OM-2 units.
+
+struct DeckThermal t_die long t_sink long t_amb long end
+struct DeckPolicy profile long p_budget long p_gpu_budget long t_ceil long tau long end
+struct DeckProp p_gpu long p_cpu long p_unc long fan_pct long end
+struct DeckCmd p_gpu long p_cpu long p_unc long fan_pct long fail_closed long clamped long end
+struct DeckPlan p_gpu_req long p_cpu_req long p_unc_req long fan_req long precool_active long precool_fan long trough_mw long end
+
+struct PrefetchCfg total_ram_mb ulong vram_used_mb ulong vram_reserve_mb ulong chunk_kb ulong n_chunks ulong n_slots ulong top_k ulong decay_at ulong end
+struct PrefetchStats observed ulong predicted ulong admitted ulong capped_vram ulong hits ulong misses ulong prefetched_kb ulong budget_kb ulong end
+
+struct SchedPlan topo long total_cpus long game_mask ulong bg_mask ulong render_cpu long main_cpu long audio_cpu long ccd0_cpus long pcore_cpus long ecore_cpus long smt_avoid long end
+
+struct PaceStats ok ulong n ulong target_hz ulong target_us ulong min_us ulong p50_us ulong p95_us ulong p99_us ulong low1_fps_x10 ulong low01_fps_x10 ulong avg_fps_x10 ulong stutter_25ms ulong fps_per_w_x100 ulong max_us ulong end
+struct PaceABCompare p50_gain_pm long p99_gain_pm long low1_gain_pm long stutter_delta long fpw_gain_pm long verdict long end
+
+note Hardware profile IDs (identical to proof/DeckCBF.lean Profile)
+const DECK_PROF_LCD long 0
+const DECK_PROF_OLED long 1
+const DECK_PROF_ALLY long 2
+const DECK_PROF_DESKTOP long 3
+
+note Per-profile hard power envelopes (mW)
+const DECK_LCD_TOTAL_MAX long 15000
+const DECK_LCD_GPU_MAX long 12000
+const DECK_LCD_UNC_MAX long 2500
+const DECK_LCD_T_CEIL long 85000
+
+const DECK_OLED_TOTAL_MAX long 15000
+const DECK_OLED_GPU_MAX long 12500
+const DECK_OLED_UNC_MAX long 2000
+const DECK_OLED_T_CEIL long 83000
+
+const DECK_ALLY_TOTAL_MAX long 28000
+const DECK_ALLY_GPU_MAX long 22000
+const DECK_ALLY_UNC_MAX long 4000
+const DECK_ALLY_T_CEIL long 88000
+
+const DECK_DESK_TOTAL_MAX long 120000
+const DECK_DESK_GPU_MAX long 90000
+const DECK_DESK_UNC_MAX long 15000
+const DECK_DESK_T_CEIL long 85000
+
+const DECK_T_CEIL_ABS_MAX long 95000
+const DECK_T_CRIT_MC long 100000
+const DECK_FAN_MIN long 20
+const DECK_FAN_MAX long 100
+
+note Discrete 2-node handheld/APU thermal constants (dt = 1 s, exact mirror of DeckCBF.lean)
+const DECK_THERMAL_SCALE long 1000
+const DECK_K_GPU_HEAT long 60
+const DECK_K_CPU_HEAT long 35
+const DECK_K_DS_COND long 120
+const DECK_K_SINK_IN long 12
+const DECK_K_FAN_BASE long 2
+const DECK_K_FAN_SLOPE long 10
+const DECK_SINK_SCALE long 100000
+
+note Game workload bias modes for CPU<->GPU Watt split
+const DECK_BIAS_BALANCED long 0
+const DECK_BIAS_GPU long 1
+const DECK_BIAS_CPU long 2
+
+note Shared buffered stdout/stderr + read-only sysfs/proc scratch globals
+global g_op_out uchar 16384
+global g_op_pos ulong 1
+global g_op_meta long 16
+global g_op_path uchar 256
+global g_op_rbuf uchar 512
+
+text op_t_nl "\n"
+text op_t_sp " "
+text op_t_pass "PASS "
+text op_t_fail "FAIL "
+text op_t_dot "."
+
+note ---- Shared buffered I/O, formatting, parsing, and read-only file helpers ----
+
+fn op_flush_fd fd int to void
+used = get g_op_pos 0
+if eq used 0
+ret
+end
+off = ulong 0
+while lt off used bound 16384
+k = write fd g_op_out off sub used off
+if le k 0
+break
+end
+off = add off ulong k
+end
+put g_op_pos 0 0
+end
+
+fn op_flush to void
+op_flush_fd 1
+end
+
+fn op_putb b uchar to void
+used = get g_op_pos 0
+if ge used 16384
+op_flush_fd 1
+used = get g_op_pos 0
+end
+put g_op_out used b
+put g_op_pos 0 add used 1
+end
+
+fn op_puts s view uchar * to void
+n = len s
+if gt n 16384
+n = ulong 16384
+end
+for i ulong n bound 16384
+op_putb get s i
+end
+end
+
+fn op_put_u64 v ulong to void
+if ge v 10
+op_put_u64 div v 10
+end
+d = rem v 10
+op_putb uchar add 48 d
+end
+
+fn op_put_i64 v long to void
+if lt v 0
+op_putb 45
+q = div v -10
+r = rem v 10
+if lt r 0
+r = neg r
+end
+if gt q 0
+op_put_u64 ulong q
+end
+op_putb uchar add 48 ulong r
+ret
+end
+op_put_u64 ulong v
+end
+
+fn op_put_hex64 v ulong to void
+op_putb 48
+op_putb 120
+started = false
+for k ulong 16
+sh = mul sub 15 k 4
+nib = and shr v sh 15
+if or ne nib 0 or started eq k 15
+started = true
+if lt nib 10
+op_putb uchar add 48 nib
+else
+op_putb uchar add 87 nib
+end
+end
+end
+end
+
+fn op_put_fixed1 v ulong to void
+op_put_u64 div v 10
+op_putb 46
+op_putb uchar add 48 rem v 10
+end
+
+fn op_put_fixed2 v ulong to void
+op_put_u64 div v 100
+op_putb 46
+f = rem v 100
+op_putb uchar add 48 div f 10
+op_putb uchar add 48 rem f 10
+end
+
+fn op_put_fixed3 v long to void
+whole = ulong 0
+frac = ulong 0
+if lt v 0
+op_putb 45
+q = div v -1000
+r = rem v 1000
+if lt r 0
+r = neg r
+end
+whole = ulong q
+frac = ulong r
+else
+whole = ulong div v 1000
+frac = ulong rem v 1000
+end
+op_put_u64 whole
+op_putb 46
+op_putb uchar add 48 div frac 100
+op_putb uchar add 48 rem div frac 10 10
+op_putb uchar add 48 rem frac 10
+end
+
+fn op_eq_view a view uchar * b view uchar * to bool
+na = len a
+nb = len b
+if ne na nb
+ret false
+end
+if gt na 4096
+ret false
+end
+for i ulong na bound 4096
+if ne get a i get b i
+ret false
+end
+end
+ret true
+end
+
+fn op_is_ws c uchar to bool
+if or eq c 32 eq c 9
+ret true
+end
+if or eq c 10 eq c 13
+ret true
+end
+ret false
+end
+
+note Parse signed i64 from byte slice; returns ok flag in g_op_meta[15] (1=ok, 0=err)
+fn op_parse_i64 s view uchar * to long
+n = len s
+if or eq n 0 gt n 64
+put g_op_meta 15 0
+ret 0
+end
+i = ulong 0
+while lt i n bound 64
+if or eq get s i 32 eq get s i 9
+i = add i 1
+else
+break
+end
+end
+if ge i n
+put g_op_meta 15 0
+ret 0
+end
+is_neg = false
+if eq get s i 45
+is_neg = true
+i = add i 1
+else
+if eq get s i 43
+i = add i 1
+end
+end
+if ge i n
+put g_op_meta 15 0
+ret 0
+end
+acc = ulong 0
+digits = ulong 0
+while lt i n bound 64
+c = get s i
+if and ge c 48 le c 57
+if gt acc 900000000000000000
+put g_op_meta 15 0
+ret 0
+end
+acc = add mul acc 10 ulong sub c 48
+digits = add digits 1
+i = add i 1
+else
+if op_is_ws c
+break
+end
+put g_op_meta 15 0
+ret 0
+end
+end
+while lt i n bound 64
+if not op_is_ws get s i
+put g_op_meta 15 0
+ret 0
+end
+i = add i 1
+end
+if eq digits 0
+put g_op_meta 15 0
+ret 0
+end
+put g_op_meta 15 1
+if is_neg
+ret neg long acc
+end
+ret long acc
+end
+
+note Strictly read-only file read into g_op_rbuf (O_RDONLY=0, mode=0, hw_writes=0)
+fn op_path_append pos ulong s view uchar * to ulong
+n = len s
+w = pos
+if gt add w n 250
+ret w
+end
+for i ulong n bound 256
+put g_op_path w get s i
+w = add w 1
+end
+ret w
+end
+
+fn op_path_append_u64 pos ulong v ulong to ulong
+w = pos
+if ge v 10
+w = op_path_append_u64 w div v 10
+end
+if lt w 250
+put g_op_path w uchar add 48 rem v 10
+w = add w 1
+end
+ret w
+end
+
+fn op_read_gpath_ro plen ulong to long
+if or eq plen 0 gt plen 250
+ret -1
+end
+fdl = fopen g_op_path 0 plen 0 0
+if lt fdl 0
+ret -1
+end
+fd = int fdl
+got = ulong 0
+while lt got 500 bound 16
+k = read fd g_op_rbuf got sub 500 got
+if lt k 0
+cl1 = fclose fd
+ret -1
+end
+if eq k 0
+break
+end
+got = add got ulong k
+end
+cl2 = fclose fd
+ret long got
+end
+
+fn op_report ok bool name view uchar * to long
+if ok
+op_puts op_t_pass
+op_puts name
+op_puts op_t_nl
+ret 1
+end
+op_puts op_t_fail
+op_puts name
+op_puts op_t_nl
+ret 0
+end
+
+note ---- Discrete Thermal & Power CBF Safety Filter (1:1 mirror of proof/DeckCBF.lean) ----
+
+fn dc_min a long b long to long
+if le a b
+ret a
+end
+ret b
+end
+
+fn dc_max a long b long to long
+if ge a b
+ret a
+end
+ret b
+end
+
+fn dc_clamp_nonneg x long hi long to long
+if le hi 0
+ret 0
+end
+if le x 0
+ret 0
+end
+if ge x hi
+ret hi
+end
+ret x
+end
+
+note Exact ceiling division for b > 0, rounding toward +infinity (mirror of DeckCBF.ceilDiv)
+fn dc_ceil_div a long b long to long
+requires gt b 0
+if lt a 0
+ret div a b
+end
+q = div a b
+r = rem a b
+if gt r 0
+ret add q 1
+end
+ret q
+end
+
+fn dc_profile_valid prof long to bool
+ret and ge prof DECK_PROF_LCD le prof DECK_PROF_DESKTOP
+end
+
+fn dc_profile_hard_total prof long to long
+if eq prof DECK_PROF_LCD
+ret DECK_LCD_TOTAL_MAX
+end
+if eq prof DECK_PROF_OLED
+ret DECK_OLED_TOTAL_MAX
+end
+if eq prof DECK_PROF_ALLY
+ret DECK_ALLY_TOTAL_MAX
+end
+if eq prof DECK_PROF_DESKTOP
+ret DECK_DESK_TOTAL_MAX
+end
+ret 0
+end
+
+fn dc_profile_hard_gpu prof long to long
+if eq prof DECK_PROF_LCD
+ret DECK_LCD_GPU_MAX
+end
+if eq prof DECK_PROF_OLED
+ret DECK_OLED_GPU_MAX
+end
+if eq prof DECK_PROF_ALLY
+ret DECK_ALLY_GPU_MAX
+end
+if eq prof DECK_PROF_DESKTOP
+ret DECK_DESK_GPU_MAX
+end
+ret 0
+end
+
+fn dc_profile_hard_unc prof long to long
+if eq prof DECK_PROF_LCD
+ret DECK_LCD_UNC_MAX
+end
+if eq prof DECK_PROF_OLED
+ret DECK_OLED_UNC_MAX
+end
+if eq prof DECK_PROF_ALLY
+ret DECK_ALLY_UNC_MAX
+end
+if eq prof DECK_PROF_DESKTOP
+ret DECK_DESK_UNC_MAX
+end
+ret 0
+end
+
+fn dc_profile_default_tceil prof long to long
+if eq prof DECK_PROF_LCD
+ret DECK_LCD_T_CEIL
+end
+if eq prof DECK_PROF_OLED
+ret DECK_OLED_T_CEIL
+end
+if eq prof DECK_PROF_ALLY
+ret DECK_ALLY_T_CEIL
+end
+if eq prof DECK_PROF_DESKTOP
+ret DECK_DESK_T_CEIL
+end
+ret DECK_LCD_T_CEIL
+end
+
+note Barrier function: h = T_ceil - T_die - tau * dT (mirror of DeckCBF.barrierH)
+fn dc_barrier_h t_ceil long t_die long tau long dt long to long
+ret sub sub t_ceil t_die mul tau dt
+end
+
+note Die thermal input in scaled units (mirror of DeckCBF.dieHeat)
+fn dc_die_heat p_gpu long p_cpu long p_unc long to long
+ret add mul DECK_K_GPU_HEAT p_gpu mul DECK_K_CPU_HEAT add p_cpu p_unc
+end
+
+note Die-to-sink passive cooling (mirror of DeckCBF.dieCoolDs)
+fn dc_die_cool_ds st view DeckThermal to long
+ret mul DECK_K_DS_COND sub get st t_die get st t_sink
+end
+
+note Conservative 1-step Node 1 (T_die) delta in mC (mirror of DeckCBF.nextDieDelta)
+fn dc_next_die_delta st view DeckThermal p_gpu long p_cpu long p_unc long to long
+heat = dc_die_heat p_gpu p_cpu p_unc
+cool = dc_die_cool_ds st
+ret dc_ceil_div sub heat cool DECK_THERMAL_SCALE
+end
+
+note Conservative 1-step Node 2 (T_sink) delta in mC (mirror of DeckCBF.nextSinkDelta)
+fn dc_next_sink_delta st view DeckThermal fan_pct long to long
+td = get st t_die
+ts = get st t_sink
+ta = get st t_amb
+heat_in = mul mul DECK_K_SINK_IN 100 sub td ts
+fan_g = add mul DECK_K_FAN_BASE 100 mul DECK_K_FAN_SLOPE fan_pct
+cool_amb = mul fan_g sub ts ta
+ret dc_ceil_div sub heat_in cool_amb DECK_SINK_SCALE
+end
+
+note Discrete 2-node thermal state transition (mirror of DeckCBF.stepThermal)
+fn dc_step_thermal st view DeckThermal cmd view DeckCmd nxt edit DeckThermal to void
+dt_die = dc_next_die_delta st get cmd p_gpu get cmd p_cpu get cmd p_unc
+dt_sink = dc_next_sink_delta st get cmd fan_pct
+put nxt t_die add get st t_die dt_die
+put nxt t_sink add get st t_sink dt_sink
+put nxt t_amb get st t_amb
+end
+
+note Policy validity check (mirror of DeckCBF.policyValid)
+fn dc_policy_valid pol view DeckPolicy to bool
+if not dc_profile_valid get pol profile
+ret false
+end
+if le get pol p_budget 0
+ret false
+end
+if lt get pol p_gpu_budget 0
+ret false
+end
+if le get pol t_ceil 0
+ret false
+end
+if gt get pol t_ceil DECK_T_CEIL_ABS_MAX
+ret false
+end
+if lt get pol tau 0
+ret false
+end
+ret true
+end
+
+note Raw signed heat budget before non-neg clamp (mirror of DeckCBF.rawHeatBudget)
+fn dc_raw_heat_budget st view DeckThermal pol view DeckPolicy to long
+tau = get pol tau
+if lt tau 0
+ret 0
+end
+headroom = sub get pol t_ceil get st t_die
+dt_max = div headroom add tau 1
+ret add mul DECK_THERMAL_SCALE dt_max dc_die_cool_ds st
+end
+
+note Maximum thermally-safe scaled die heat (mirror of DeckCBF.maxHeatSafe)
+fn dc_max_heat_safe st view DeckThermal pol view DeckPolicy to long
+tc = get pol t_ceil
+if ge get st t_die tc
+ret 0
+end
+if ge get st t_sink tc
+ret 0
+end
+if lt get pol tau 0
+ret 0
+end
+raw = dc_raw_heat_budget st pol
+if le raw 0
+ret 0
+end
+ret raw
+end
+
+note Fail-closed predicate (mirror of DeckCBF.mustFailClosed)
+fn dc_must_fail_closed st view DeckThermal pol view DeckPolicy to bool
+if not dc_policy_valid pol
+ret true
+end
+tc = get pol t_ceil
+if ge get st t_die tc
+ret true
+end
+if ge get st t_sink tc
+ret true
+end
+if lt dc_raw_heat_budget st pol 0
+ret true
+end
+ret false
+end
+
+note Monotonic safety fan floor (mirror of DeckCBF.safeFanFloor)
+fn dc_safe_fan_floor headroom long therm_clamped long to long
+if or ne therm_clamped 0 le headroom 5000
+ret DECK_FAN_MAX
+end
+if le headroom 10000
+ret 85
+end
+if le headroom 18000
+ret 65
+end
+if le headroom 28000
+ret 45
+end
+ret DECK_FAN_MIN
+end
+
+note Stage A: Profile-enveloped power-budget clamp (Uncore -> CPU -> GPU)
+fn dc_power_clamp pol view DeckPolicy prop view DeckProp r edit DeckProp to void
+prof = get pol profile
+p_bud = dc_min get pol p_budget dc_profile_hard_total prof
+p_unc1 = dc_clamp_nonneg get prop p_unc dc_min dc_profile_hard_unc prof p_bud
+put r p_unc p_unc1
+rem1 = sub p_bud p_unc1
+p_cpu1 = dc_clamp_nonneg get prop p_cpu rem1
+put r p_cpu p_cpu1
+rem1 = sub rem1 p_cpu1
+p_gcap = dc_min dc_profile_hard_gpu prof dc_min get pol p_gpu_budget p_bud
+put r p_gpu dc_clamp_nonneg get prop p_gpu dc_min p_gcap rem1
+put r fan_pct get prop fan_pct
+end
+
+note Stage B: Discrete thermal CBF water-fill clamp (dieHeat <= maxHeat)
+fn dc_thermal_clamp r view DeckProp max_heat long res edit DeckCmd to void
+h_unc = dc_min mul DECK_K_CPU_HEAT get r p_unc max_heat
+p_unc2 = div h_unc DECK_K_CPU_HEAT
+rem1 = sub max_heat h_unc
+h_cpu = dc_min mul DECK_K_CPU_HEAT get r p_cpu rem1
+p_cpu2 = div h_cpu DECK_K_CPU_HEAT
+rem2 = sub rem1 h_cpu
+h_gpu = dc_min mul DECK_K_GPU_HEAT get r p_gpu rem2
+p_gpu2 = div h_gpu DECK_K_GPU_HEAT
+put res p_unc p_unc2
+put res p_cpu p_cpu2
+put res p_gpu p_gpu2
+end
+
+note Full Fail-Closed Discrete Thermal & Power CBF Filter (exact 1:1 mirror of DeckCBF.cbfFilter)
+fn dc_cbf_filter st view DeckThermal pol view DeckPolicy prop view DeckProp res edit DeckCmd to void
+r1 = new DeckProp 0 0 0 0
+if dc_must_fail_closed st pol
+put res p_gpu 0
+put res p_cpu 0
+put res p_unc 0
+put res fan_pct DECK_FAN_MAX
+put res fail_closed 1
+put res clamped 1
+ret
+end
+dc_power_clamp pol prop r1
+max_h = dc_max_heat_safe st pol
+dc_thermal_clamp r1 max_h res
+tc = long 0
+if lt get res p_unc get r1 p_unc
+tc = 1
+end
+if lt get res p_cpu get r1 p_cpu
+tc = 1
+end
+if lt get res p_gpu get r1 p_gpu
+tc = 1
+end
+headroom = sub get pol t_ceil get st t_die
+ffloor = dc_safe_fan_floor headroom tc
+fan_req_c = dc_max DECK_FAN_MIN get prop fan_pct
+fan_out = dc_min DECK_FAN_MAX dc_max ffloor fan_req_c
+put res fan_pct fan_out
+put res fail_closed 0
+cl = long 0
+if ne get res p_gpu get prop p_gpu
+cl = 1
+end
+if ne get res p_cpu get prop p_cpu
+cl = 1
+end
+if ne get res p_unc get prop p_unc
+cl = 1
+end
+if ne fan_out get prop fan_pct
+cl = 1
+end
+put res clamped cl
+end
+
+note Gaming CPU<->GPU Watt-budget allocator strictly inside profile budget
+fn dc_allocate_game_watts pol view DeckPolicy bias long plan edit DeckPlan to void
+put plan precool_active 0
+put plan precool_fan 0
+put plan trough_mw 0
+if not dc_policy_valid pol
+put plan p_gpu_req 0
+put plan p_cpu_req 0
+put plan p_unc_req 0
+put plan fan_req DECK_FAN_MAX
+ret
+end
+prof = get pol profile
+bud = dc_min get pol p_budget dc_profile_hard_total prof
+p_unc = dc_min dc_profile_hard_unc prof div mul bud 12 100
+if lt p_unc 1200
+p_unc = dc_min dc_profile_hard_unc prof dc_min 1200 bud
+end
+put plan p_unc_req p_unc
+rem1 = sub bud p_unc
+cpu_pct = long 32
+if eq bias DECK_BIAS_GPU
+cpu_pct = 24
+else
+if eq bias DECK_BIAS_CPU
+cpu_pct = 45
+end
+end
+p_cpu = div mul rem1 cpu_pct 100
+p_gpu = sub rem1 p_cpu
+hgpu = dc_min dc_profile_hard_gpu prof get pol p_gpu_budget
+if gt p_gpu hgpu
+p_cpu = add p_cpu sub p_gpu hgpu
+p_gpu = hgpu
+end
+put plan p_cpu_req p_cpu
+put plan p_gpu_req p_gpu
+put plan fan_req 40
+end
+
+fn dc_precool_trough pc_fan long tpct long plan edit DeckPlan to void
+put plan precool_active 1
+put plan precool_fan pc_fan
+if gt pc_fan get plan fan_req
+put plan fan_req pc_fan
+end
+cur_g = get plan p_gpu_req
+tr = div mul cur_g tpct 100
+put plan p_gpu_req sub cur_g tr
+put plan trough_mw tr
+end
+
+note Anticipatory pre-cooling for shader compilation / heavy scene bursts
+fn dc_apply_precool st view DeckThermal pol view DeckPolicy burst_mw long burst_sec long plan edit DeckPlan to void
+put plan precool_active 0
+put plan precool_fan 0
+put plan trough_mw 0
+if not dc_policy_valid pol
+ret
+end
+if or le burst_mw 0 le burst_sec 0
+ret
+end
+b_gpu = dc_min burst_mw dc_profile_hard_gpu get pol profile
+dt_b = dc_next_die_delta st b_gpu get plan p_cpu_req get plan p_unc_req
+t_proj = add get st t_die mul dc_min burst_sec 60 dc_max 0 dt_b
+h_burst = dc_barrier_h get pol t_ceil get st t_die get pol tau dt_b
+if or ge t_proj get pol t_ceil le h_burst 0
+dc_precool_trough DECK_FAN_MAX 30 plan
+ret
+end
+if ge t_proj sub get pol t_ceil 4000
+dc_precool_trough 85 18 plan
+ret
+end
+if lt h_burst 4000
+dc_precool_trough 85 18 plan
+ret
+end
+if ge get st t_die sub get pol t_ceil 8000
+dc_precool_trough 85 18 plan
+end
+end
+
+fn dc_filter_plan st view DeckThermal pol view DeckPolicy plan view DeckPlan cmd edit DeckCmd to void
+pr = new DeckProp get plan p_gpu_req get plan p_cpu_req get plan p_unc_req get plan fan_req
+dc_cbf_filter st pol pr cmd
+end
+
+note ---- Internal deck_cbf self-verification tests ----
+
+text dc_m_t1 "CBF_T1_deck_lcd_15w_breach_clamped"
+text dc_m_t2 "CBF_T2_deck_oled_thermal_spike_barrier"
+text dc_m_t3 "CBF_T3_ally_28w_envelope_and_desktop"
+text dc_m_t4 "CBF_T4_overtemp_and_invalid_fail_closed"
+text dc_m_t5 "CBF_T5_precool_and_120tick_invariance"
+
+fn dc_test_t1 to bool
+st = new DeckThermal 62000 54000 25000
+pol = new DeckPolicy DECK_PROF_LCD 25000 20000 85000 2
+pr = new DeckProp 16000 8000 3000 35
+cmd = new DeckCmd 0 0 0 0 0 0
+dc_cbf_filter st pol pr cmd
+tot = add add get cmd p_gpu get cmd p_cpu get cmd p_unc
+if gt tot DECK_LCD_TOTAL_MAX
+ret false
+end
+if gt get cmd p_gpu DECK_LCD_GPU_MAX
+ret false
+end
+if ne get cmd clamped 1
+ret false
+end
+if ne get cmd fail_closed 0
+ret false
+end
+ret true
+end
+
+fn dc_test_t2 to bool
+note Steam Deck OLED 15W hot die spike (82.5C die, 80.0C heatpipe): raw 12.5W GPU + 2.5W CPU+Unc -> h = -576 < 0; CBF clamps to 6308 mW GPU, h = +168 >= 0
+st = new DeckThermal 82500 80000 25000
+pol = new DeckPolicy DECK_PROF_OLED 15000 12500 83000 2
+pr = new DeckProp 12500 2000 500 45
+dt_raw = dc_next_die_delta st 12500 2000 500
+h_raw = dc_barrier_h 83000 82500 2 dt_raw
+if ne h_raw -576
+ret false
+end
+cmd = new DeckCmd 0 0 0 0 0 0
+dc_cbf_filter st pol pr cmd
+if ne get cmd p_gpu 6308
+ret false
+end
+dt_c = dc_next_die_delta st get cmd p_gpu get cmd p_cpu get cmd p_unc
+h_c = dc_barrier_h 83000 82500 2 dt_c
+nxt = new DeckThermal 0 0 0
+dc_step_thermal st cmd nxt
+if ne h_c 168
+ret false
+end
+if gt get nxt t_die 83000
+ret false
+end
+if ne get cmd fan_pct 100
+ret false
+end
+if ne get cmd clamped 1
+ret false
+end
+ret true
+end
+
+fn dc_test_t3 to bool
+st = new DeckThermal 60000 52000 25000
+pol_a = new DeckPolicy DECK_PROF_ALLY 35000 30000 88000 2
+pr_a = new DeckProp 26000 10000 5000 40
+cmd_a = new DeckCmd 0 0 0 0 0 0
+dc_cbf_filter st pol_a pr_a cmd_a
+tot_a = add add get cmd_a p_gpu get cmd_a p_cpu get cmd_a p_unc
+if gt tot_a DECK_ALLY_TOTAL_MAX
+ret false
+end
+if gt get cmd_a p_gpu DECK_ALLY_GPU_MAX
+ret false
+end
+pol_d = new DeckPolicy DECK_PROF_DESKTOP 120000 90000 85000 2
+pr_d = new DeckProp 85000 25000 10000 50
+cmd_d = new DeckCmd 0 0 0 0 0 0
+dc_cbf_filter st pol_d pr_d cmd_d
+tot_d = add add get cmd_d p_gpu get cmd_d p_cpu get cmd_d p_unc
+if gt tot_d DECK_DESK_TOTAL_MAX
+ret false
+end
+if ne get cmd_d fail_closed 0
+ret false
+end
+ret true
+end
+
+fn dc_test_t4 to bool
+st_hot = new DeckThermal 86000 72000 25000
+pol = new DeckPolicy DECK_PROF_LCD 15000 12000 85000 2
+pr = new DeckProp 10000 3000 1500 50
+cmd = new DeckCmd 0 0 0 0 0 0
+dc_cbf_filter st_hot pol pr cmd
+if or ne get cmd fail_closed 1 ne get cmd fan_pct 100
+ret false
+end
+if or ne get cmd p_gpu 0 or ne get cmd p_cpu 0 ne get cmd p_unc 0
+ret false
+end
+st_ok = new DeckThermal 60000 50000 25000
+pol_bad = new DeckPolicy DECK_PROF_LCD 0 12000 85000 2
+dc_cbf_filter st_ok pol_bad pr cmd
+if ne get cmd fail_closed 1
+ret false
+end
+pol_bad2 = new DeckPolicy 99 15000 12000 85000 2
+dc_cbf_filter st_ok pol_bad2 pr cmd
+if ne get cmd fail_closed 1
+ret false
+end
+pol_bad3 = new DeckPolicy DECK_PROF_LCD 15000 12000 98000 2
+dc_cbf_filter st_ok pol_bad3 pr cmd
+if ne get cmd fail_closed 1
+ret false
+end
+ret true
+end
+
+fn dc_test_t5a_precool to bool
+st = new DeckThermal 78000 74000 25000
+pol = new DeckPolicy DECK_PROF_LCD 15000 12000 85000 2
+pl = new DeckPlan 0 0 0 0 0 0 0
+dc_allocate_game_watts pol DECK_BIAS_BALANCED pl
+dc_apply_precool st pol 12000 15 pl
+if ne get pl precool_active 1
+ret false
+end
+if lt get pl precool_fan 85
+ret false
+end
+ret true
+end
+
+fn dc_check_idem cur view DeckThermal pol view DeckPolicy cmd view DeckCmd to bool
+pr = new DeckProp get cmd p_gpu get cmd p_cpu get cmd p_unc get cmd fan_pct
+cmd2 = new DeckCmd 0 0 0 0 0 0
+dc_cbf_filter cur pol pr cmd2
+if ne get cmd2 p_gpu get cmd p_gpu
+ret false
+end
+if ne get cmd2 p_cpu get cmd p_cpu
+ret false
+end
+if ne get cmd2 p_unc get cmd p_unc
+ret false
+end
+if ne get cmd2 fan_pct get cmd fan_pct
+ret false
+end
+ret true
+end
+
+fn dc_test_t5b_loop to bool
+pol = new DeckPolicy DECK_PROF_LCD 15000 12000 85000 2
+cur = new DeckThermal 65000 55000 25000
+nxt = new DeckThermal 0 0 0
+cmd = new DeckCmd 0 0 0 0 0 0
+adv = new DeckProp 18000 7000 3000 25
+for step ulong 120
+dc_cbf_filter cur pol adv cmd
+if gt add add get cmd p_gpu get cmd p_cpu get cmd p_unc DECK_LCD_TOTAL_MAX
+ret false
+end
+if eq get cmd fail_closed 0
+dt = dc_next_die_delta cur get cmd p_gpu get cmd p_cpu get cmd p_unc
+if lt dc_barrier_h get pol t_ceil get cur t_die get pol tau dt 0
+ret false
+end
+end
+if not dc_check_idem cur pol cmd
+ret false
+end
+dc_step_thermal cur cmd nxt
+if gt get nxt t_die get pol t_ceil
+ret false
+end
+if gt get nxt t_sink get pol t_ceil
+ret false
+end
+put cur t_die get nxt t_die
+put cur t_sink get nxt t_sink
+end
+ret true
+end
+
+fn dc_test_t5 to bool
+if not dc_test_t5a_precool
+ret false
+end
+ret dc_test_t5b_loop
+end
+
+fn dc_run_tests to long
+p = long 0
+p = add p op_report dc_test_t1 dc_m_t1
+p = add p op_report dc_test_t2 dc_m_t2
+p = add p op_report dc_test_t3 dc_m_t3
+p = add p op_report dc_test_t4 dc_m_t4
+p = add p op_report dc_test_t5 dc_m_t5
+ret p
+end

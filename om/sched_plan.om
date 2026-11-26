@@ -1,0 +1,210 @@
+note SPDX-License-Identifier: Apache-2.0
+note om/sched_plan.om
+note Pure seeded OM-2 hybrid CPU topology & thread-isolation planner.
+note Supports:
+note   0 = Steam Deck Zen 2 (4c/8t, physical-core priority, OS/Gamescope isolated to core 0)
+note   1 = AMD Ryzen X3D dual-CCD (V-Cache CCD0 game isolation vs CCD1 background/compositor)
+note   2 = Intel Hybrid (P-core game isolation vs E-core background/streaming/audio)
+note   3 = ARM big.LITTLE X925/A725 (big X925 game isolation vs A725 background)
+
+const SCHED_TOPO_DECK_ZEN2 long 0
+const SCHED_TOPO_RYZEN_X3D long 1
+const SCHED_TOPO_INTEL_HYBRID long 2
+const SCHED_TOPO_ARM_BIGLITTLE long 3
+
+fn sp_popcount m ulong to long
+cnt = long 0
+for b ulong 64
+if ne and shr m b 1 0
+cnt = add cnt 1
+end
+end
+ret cnt
+end
+
+fn sp_mask_has m ulong cpu long to bool
+if or lt cpu 0 ge cpu 64
+ret false
+end
+ret ne and shr m ulong cpu 1 0
+end
+
+fn sp_plan_topology topo long smt_avoid long pl edit SchedPlan to bool
+put pl topo topo
+put pl total_cpus 0
+put pl game_mask 0
+put pl bg_mask 0
+put pl render_cpu -1
+put pl main_cpu -1
+put pl audio_cpu -1
+put pl ccd0_cpus 0
+put pl pcore_cpus 0
+put pl ecore_cpus 0
+put pl smt_avoid smt_avoid
+if eq topo SCHED_TOPO_DECK_ZEN2
+note Steam Deck Zen 2 4c/8t: physical cores 0..3, SMT siblings 4..7
+note Isolate OS/Gamescope/audio to core 0 (+ sibling 4 = 0x11)
+note Pin game threads to physical cores 1..3 (0x0e if smt_avoid!=0, else 0xee)
+put pl total_cpus 8
+put pl bg_mask ulong 0x11
+if ne smt_avoid 0
+put pl game_mask ulong 0x0e
+else
+put pl game_mask ulong 0xee
+end
+put pl render_cpu 1
+put pl main_cpu 2
+put pl audio_cpu 0
+put pl ccd0_cpus 8
+put pl pcore_cpus 4
+put pl ecore_cpus 0
+ret true
+end
+if eq topo SCHED_TOPO_RYZEN_X3D
+note AMD Ryzen X3D dual-CCD (16 logical CPUs modeled: CCD0 V-Cache 0..7, CCD1 freq 8..15)
+note Zero cross-CCD Infinity Fabric thrash: game on CCD0 (0x00ff), background on CCD1 (0xff00)
+put pl total_cpus 16
+put pl game_mask ulong 0x00ff
+put pl bg_mask ulong 0xff00
+put pl render_cpu 0
+put pl main_cpu 2
+put pl audio_cpu 8
+put pl ccd0_cpus 8
+put pl pcore_cpus 8
+put pl ecore_cpus 8
+ret true
+end
+if eq topo SCHED_TOPO_INTEL_HYBRID
+note Intel Hybrid (8 P-cores 0..7 + 8 E-cores 8..15)
+note Pin render/simulation to P-cores (0x00ff); isolate compositor/audio/streaming to E-cores (0xff00)
+put pl total_cpus 16
+put pl game_mask ulong 0x00ff
+put pl bg_mask ulong 0xff00
+put pl render_cpu 0
+put pl main_cpu 1
+put pl audio_cpu 8
+put pl ccd0_cpus 0
+put pl pcore_cpus 8
+put pl ecore_cpus 8
+ret true
+end
+if eq topo SCHED_TOPO_ARM_BIGLITTLE
+note ARM big.LITTLE X925/A725 (10 A725 efficiency 0..9, 10 X925 big 10..19)
+note Pin game threads to X925 big cores (0xffc00); isolate OS/background to A725 (0x03ff)
+put pl total_cpus 20
+put pl bg_mask ulong 0x03ff
+put pl game_mask ulong 0xffc00
+put pl render_cpu 10
+put pl main_cpu 11
+put pl audio_cpu 0
+put pl ccd0_cpus 0
+put pl pcore_cpus 10
+put pl ecore_cpus 10
+ret true
+end
+ret false
+end
+
+fn sp_verify_plan pl view SchedPlan to bool
+gm = get pl game_mask
+bm = get pl bg_mask
+if or eq gm 0 eq bm 0
+ret false
+end
+note Disjoint game vs background isolation masks
+if ne and gm bm 0
+ret false
+end
+if not sp_mask_has gm get pl render_cpu
+ret false
+end
+if not sp_mask_has gm get pl main_cpu
+ret false
+end
+if not sp_mask_has bm get pl audio_cpu
+ret false
+end
+if eq get pl render_cpu get pl main_cpu
+ret false
+end
+ret true
+end
+
+text sp_m_t1 "SCHED_T1_deck_zen2_4c8t_isolation"
+text sp_m_t2 "SCHED_T2_ryzen_x3d_vcache_ccd0_pin"
+text sp_m_t3 "SCHED_T3_intel_hybrid_pcore_ecore"
+text sp_m_t4 "SCHED_T4_arm_biglittle_x925_a725"
+
+fn sp_test_t1 to bool
+pl = new SchedPlan 0 0 0 0 0 0 0 0 0 0 0
+if not sp_plan_topology SCHED_TOPO_DECK_ZEN2 1 pl
+ret false
+end
+if not sp_verify_plan pl
+ret false
+end
+if ne sp_popcount get pl game_mask 3
+ret false
+end
+ret true
+end
+
+fn sp_test_t2 to bool
+pl = new SchedPlan 0 0 0 0 0 0 0 0 0 0 0
+if not sp_plan_topology SCHED_TOPO_RYZEN_X3D 0 pl
+ret false
+end
+if not sp_verify_plan pl
+ret false
+end
+if ne get pl game_mask ulong 0x00ff
+ret false
+end
+if ne get pl bg_mask ulong 0xff00
+ret false
+end
+ret true
+end
+
+fn sp_test_t3 to bool
+pl = new SchedPlan 0 0 0 0 0 0 0 0 0 0 0
+if not sp_plan_topology SCHED_TOPO_INTEL_HYBRID 0 pl
+ret false
+end
+if not sp_verify_plan pl
+ret false
+end
+if ne get pl pcore_cpus 8
+ret false
+end
+if ne get pl ecore_cpus 8
+ret false
+end
+ret true
+end
+
+fn sp_test_t4 to bool
+pl = new SchedPlan 0 0 0 0 0 0 0 0 0 0 0
+if not sp_plan_topology SCHED_TOPO_ARM_BIGLITTLE 0 pl
+ret false
+end
+if not sp_verify_plan pl
+ret false
+end
+if ne get pl game_mask ulong 0xffc00
+ret false
+end
+if ne get pl bg_mask ulong 0x03ff
+ret false
+end
+ret true
+end
+
+fn sp_run_tests to long
+p = long 0
+p = add p op_report sp_test_t1 sp_m_t1
+p = add p op_report sp_test_t2 sp_m_t2
+p = add p op_report sp_test_t3 sp_m_t3
+p = add p op_report sp_test_t4 sp_m_t4
+ret p
+end
