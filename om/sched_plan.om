@@ -5,7 +5,7 @@ note Supports:
 note   0 = Steam Deck Zen 2 (4c/8t, physical-core priority, OS/Gamescope isolated to core 0)
 note   1 = AMD Ryzen X3D dual-CCD (V-Cache CCD0 game isolation vs CCD1 background/compositor)
 note   2 = Intel Hybrid (P-core game isolation vs E-core background/streaming/audio)
-note   3 = ARM big.LITTLE X925/A725 (big X925 game isolation vs A725 background)
+note   3 = ARM big.LITTLE X925/A725 (DGX Spark Grace interleaved: X925 5..9,15..19 game vs A725 0..4,10..14 bg)
 
 const SCHED_TOPO_DECK_ZEN2 long 0
 const SCHED_TOPO_RYZEN_X3D long 1
@@ -89,13 +89,13 @@ put pl ecore_cpus 8
 ret true
 end
 if eq topo SCHED_TOPO_ARM_BIGLITTLE
-note ARM big.LITTLE X925/A725 (10 A725 efficiency 0..9, 10 X925 big 10..19)
-note Pin game threads to X925 big cores (0xffc00); isolate OS/background to A725 (0x03ff)
+note ARM big.LITTLE X925/A725 (DGX Spark Grace interleaved: 10 A725 CPUs 0..4,10..14; 10 X925 CPUs 5..9,15..19)
+note Pin game threads to X925 big cores (0xf83e0); isolate OS/background to A725 (0x07c1f)
 put pl total_cpus 20
-put pl bg_mask ulong 0x03ff
-put pl game_mask ulong 0xffc00
-put pl render_cpu 10
-put pl main_cpu 11
+put pl bg_mask ulong 0x07c1f
+put pl game_mask ulong 0xf83e0
+put pl render_cpu 5
+put pl main_cpu 6
 put pl audio_cpu 0
 put pl ccd0_cpus 0
 put pl pcore_cpus 10
@@ -191,10 +191,25 @@ end
 if not sp_verify_plan pl
 ret false
 end
-if ne get pl game_mask ulong 0xffc00
+if ne get pl game_mask ulong 0xf83e0
 ret false
 end
-if ne get pl bg_mask ulong 0x03ff
+if ne get pl bg_mask ulong 0x07c1f
+ret false
+end
+if ne get pl render_cpu 5
+ret false
+end
+if ne get pl main_cpu 6
+ret false
+end
+if ne get pl audio_cpu 0
+ret false
+end
+if ne sp_popcount get pl game_mask 10
+ret false
+end
+if ne sp_popcount get pl bg_mask 10
 ret false
 end
 ret true

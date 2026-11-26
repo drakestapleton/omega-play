@@ -45,7 +45,7 @@ OMEGA-PLAY never patches game binaries, never injects into game memory, never us
 | `deck-lcd` | Steam Deck LCD (AMD Van Gogh 7 nm, 4c/8t Zen 2, 16 GB LPDDR5) | **15,000 mW** (15 W) | 12,000 mW | 2,500 mW | 85.0 °C | `deck` (Zen 2 4c/8t, OS on core 0) | 40 / 45 / 60 Hz |
 | `deck-oled` | Steam Deck OLED (AMD Sephiroth 6 nm, 4c/8t Zen 2, 16 GB LPDDR5) | **15,000 mW** (15 W) | 12,500 mW | 2,000 mW | 83.0 °C | `deck` (Zen 2 4c/8t, OS on core 0) | 40 / 45 / 60 / 90 Hz |
 | `ally` | ROG Ally / Legion Go (28 W handheld envelope) | **28,000 mW** (28 W) | 22,000 mW | 4,000 mW | 88.0 °C | `deck` / `hybrid` | 40 / 45 / 60 / 90 Hz |
-| `desktop` | Linux / SteamOS Desktop (Ryzen X3D / Intel Hybrid / ARM big.LITTLE) | **120,000 mW** (120 W) | 90,000 mW | 15,000 mW | 85.0 °C | `x3d` (CCD0 V-Cache) / `hybrid` (P-core) / `arm` (X925) | 40 / 45 / 60 / 90 Hz |
+| `desktop` | Linux / SteamOS Desktop (Ryzen X3D / Intel Hybrid / ARM big.LITTLE) | **120,000 mW** (120 W) | 90,000 mW | 15,000 mW | 85.0 °C | `x3d` (CCD0 V-Cache) / `hybrid` (P-core) / `arm` (Grace interleaved X925 `0xf83e0` vs A725 `0x07c1f`) | 40 / 45 / 60 / 90 Hz |
 
 ---
 
@@ -54,7 +54,7 @@ OMEGA-PLAY never patches game binaries, never injects into game memory, never us
 1. **Seeded Pure-Omega Core (`om/`)** — compiled deterministically by the pinned `omega-mv` seeded compiler (`OMEGA_CORE.lock`) to **both** AArch64 (`build/omega-play.a64`) and native x86-64 Linux (`target x86linux`, `build/omega-play.x86`):
    - `om/deck_cbf.om` — Exact 1:1 fixed-point mirror of `proof/DeckCBF.lean`. Enforces `P_cpu + P_gpu + P_unc <= P_budget` (clamped by profile hard envelope) and discrete 2-node thermal CBF barrier `h = T_ceil - T_die - tau * dT >= 0` with anticipatory pre-cooling for shader compilation and boss-arena thermal bursts.
    - `om/arboris_prefetch.om` — Space-Saving co-activation predictor for `.pak`/`.ucas`/MicroSD chunk streaming with a strict 16 GB unified-RAM VRAM-headroom cap (`budget = min((total_ram - vram_used - vram_reserve) / 4, 512 MB)`). Drops to `0` under VRAM pressure to prevent VRAM eviction or OOM on Steam Deck.
-   - `om/sched_plan.om` — Disjoint game/background CPU affinity planner for Steam Deck Zen 2 (4c/8t), AMD Ryzen X3D dual-CCD (V-Cache CCD0 vs CCD1), Intel Hybrid (P-core vs E-core), and ARM big.LITTLE (X925 vs A725).
+   - `om/sched_plan.om` — Disjoint game/background CPU affinity planner for Steam Deck Zen 2 (4c/8t), AMD Ryzen X3D dual-CCD (V-Cache CCD0 vs CCD1), Intel Hybrid (P-core vs E-core), and ARM big.LITTLE (DGX Spark Grace interleaved X925 CPUs 5–9,15–19 `0xf83e0` vs A725 CPUs 0–4,10–14 `0x07c1f`).
    - `om/frame_pace.om` — Just-in-time frame pacer (40/45/60/90 Hz) and paired A/B frametime comparator (`p50`, `p95`, `p99`, `1% low`, `0.1% low`, stutter count `>25 ms`, `FPS/Watt`) with a snake-oil regression catcher.
    - `om/omega_play_main.om` — Unified CLI (`probe | plan | prefetch-sim | pace-ab | gate`), refusing `--apply` fail-closed with exit code `2`.
 2. **Formal Safety Proof (`proof/DeckCBF.lean`)** — Standalone Lean 4 proof (0 `sorry`, zero Mathlib dependency) proving per-profile 15 W / 28 W / 120 W caps, fail-closed guards, barrier preservation, N-step inductive invariance, pre-cooling fan monotonicity, idempotence, and exact 1:1 numerical witnesses matching `om/deck_cbf.om`.

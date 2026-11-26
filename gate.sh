@@ -115,6 +115,12 @@ grep -q "PRECOOL active=1" "$WORK_DIR/plan_oled.out" || fail "deck-oled precool 
 "$HOST_BIN" plan --profile ally --watts 28 --topo hybrid --hz 60 > "$WORK_DIR/plan_ally.out" \
     || fail "omega-play plan ally failed"
 grep -q "profile_hard_max_mw=28000" "$WORK_DIR/plan_ally.out" || fail "ally 28W envelope missing"
+
+"$HOST_BIN" plan --profile desktop --topo arm --hz 60 > "$WORK_DIR/plan_arm.out" \
+    || fail "omega-play plan desktop arm failed"
+grep -q "hw_writes=0" "$WORK_DIR/plan_arm.out" || fail "desktop arm plan missing hw_writes=0"
+grep -q "SCHED topo=arm game_mask=0xf83e0 bg_mask=0x7c1f render_cpu=5 main_cpu=6 audio_cpu=0" "$WORK_DIR/plan_arm.out" \
+    || fail "desktop arm plan interleaved Grace masks mismatch"
 echo "PASS cli_plan_profiles_native"
 
 "$HOST_BIN" prefetch-sim > "$WORK_DIR/prefetch.out" || fail "omega-play prefetch-sim failed"
