@@ -96,4 +96,4 @@ We strictly separate host/emulated checks from physical hardware qualification.
 
 ## License
 
-Apache-2.0 (see [LICENSE](LICENSE)).
+MIT License (see [LICENSE](LICENSE)).

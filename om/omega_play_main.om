@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note om/omega_play_main.om
 note Unified pure-Omega CLI binary for omega-play (Steam Deck LCD/OLED, ROG Ally/Legion Go, Linux/SteamOS).
 note Subcommands: probe | plan | prefetch-sim | pace-ab | gate

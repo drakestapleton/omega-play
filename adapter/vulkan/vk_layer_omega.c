@@ -1,5 +1,5 @@
 /*
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: MIT
  * adapter/vulkan/vk_layer_omega.c
  *
  * Official Khronos Vulkan implicit layer (`VK_LAYER_OMEGA_play`) using standard

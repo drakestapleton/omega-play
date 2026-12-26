@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note om/deck_cbf.om
 note Pure seeded OM-2 thermal & CPU<->GPU Watt-budget CBF governor for Steam Deck LCD/OLED,
 note ROG Ally / Legion Go (28 W handheld), and Linux/SteamOS Desktop profiles.

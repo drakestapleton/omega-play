@@ -1,5 +1,5 @@
 /*
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: MIT
  * adapter/vulkan/test_layer_abi.c
  *
  * Standalone ABI & dispatch-chain verification harness for libVkLayer_omega_play.so.

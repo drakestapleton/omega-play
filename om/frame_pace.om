@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note om/frame_pace.om
 note Pure seeded OM-2 just-in-time frame pacer (40/45/60/90 Hz targets) and paired A/B
 note frametime comparator (p50, p95, p99, 1% low, 0.1% low, stutter >25ms, FPS/Watt)

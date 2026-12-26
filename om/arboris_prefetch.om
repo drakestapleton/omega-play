@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note om/arboris_prefetch.om
 note Pure seeded OM-2 Space-Saving co-activation predictor for .pak/.ucas/MicroSD chunk streaming
 note with a strict 16 GB unified-RAM VRAM-headroom cap (prevents VRAM eviction/OOM on Steam Deck).

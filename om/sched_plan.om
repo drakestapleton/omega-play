@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note om/sched_plan.om
 note Pure seeded OM-2 hybrid CPU topology & thread-isolation planner.
 note Supports:

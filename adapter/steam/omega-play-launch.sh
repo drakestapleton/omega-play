@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 # adapter/steam/omega-play-launch.sh
 #
 # Zero-systemd Steam & SteamOS launch wrapper (`omega-play-launch.sh %command%`)
